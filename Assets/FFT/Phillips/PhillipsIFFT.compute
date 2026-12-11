@@ -1,0 +1,381 @@
+#pragma kernel CSMain
+#pragma kernel TimeEvolution
+#pragma kernel IFFT_Horizontal
+#pragma kernel IFFT_Vertical
+#pragma kernel BitReversal_Horizontal
+#pragma kernel BitReversal_Vertical
+#pragma kernel CenterCorrection
+#pragma kernel GenerateNormalMap
+#pragma kernel GenerateSlopeSpectrum
+#pragma kernel HorizontalDisplacementSpectrum
+
+#define PI 3.14159265359f
+
+RWTexture2D<float4> Result;
+float amplitude;
+float windSpeed;
+float2 windDirection;
+float patchSize;
+
+float random(float2 seed)
+{
+    return(frac(sin(dot(seed.xy, float2(12.9898, 18.233))) * 43547.3582)) * 1;
+}
+
+float Phillips(float2 k)
+{
+    float kSize = length(k);
+    if (kSize < 0.0001)
+    {
+        return 0.0;
+    }
+    float L = (windSpeed * windSpeed) / 9.8;
+    float directionalFilter = dot(normalize(k), normalize(windDirection));
+    directionalFilter *= directionalFilter;
+
+    return(amplitude * (exp(-1.0 / ((kSize * L) * (kSize * L))) / pow(kSize, 4)) * directionalFilter);
+}
+
+float2 GetInitialTex(float2 complex, float P)
+{
+    float h01 = (complex.x * sqrt(P)) / sqrt(2.0);
+    float h02 = (complex.y * sqrt(P)) / sqrt(2.0);
+    return float2(h01, h02);
+}
+
+float2 BoxMuller(float2 uniformRandoms)
+{
+    float u1 = max(uniformRandoms.x, 0.000001);
+    float u2 = uniformRandoms.y;
+    float z1 = sqrt(-2.0 * log(u1)) * cos(2.0 * PI * u2);
+    float z2 = sqrt(-2.0 * log(u1)) * sin(2.0 * PI * u2);
+    return float2(z1, z2);
+}
+
+[numthreads(8,8,1)]
+void CSMain (uint3 id : SV_DispatchThreadID)
+{
+    uint width;
+    uint height;
+    Result.GetDimensions(width, height);
+    float n = id.x - width / 2.0;
+    float m = id.y - height / 2.0;
+    float2 k = float2(n * (2.0 * PI / patchSize), m * (2.0 * PI / patchSize));
+    float P = Phillips(k);
+
+    float complex1 = random(id.xy + float2(263.637, 672.087));
+    float complex2 = random(id.xy + float2(857.468, 946.892));
+    float2 complexNumber = BoxMuller(float2(complex1, complex2));
+
+    float2 h0 = GetInitialTex(complexNumber, P);
+
+    float2 mirrorIdxy = float2((width - id.x) % width, (height - id.y) % height);
+    float2 minusK = float2(-k.x, -k.y);
+    float minusP = Phillips(minusK);
+
+    float complex3 = random(mirrorIdxy + float2(263.637, 672.087));
+    float complex4 = random(mirrorIdxy + float2(857.468, 946.892));
+    float2 complexNumberMinus = BoxMuller(float2(complex3, complex4));
+
+    float2 minusH0 = GetInitialTex(complexNumberMinus, minusP);
+    minusH0.y = -minusH0.y;
+
+    Result[id.xy] = float4(h0.x, h0.y, minusH0.x, minusH0.y);
+}
+
+
+RWTexture2D<float4> H0Tex;
+RWTexture2D<float4> H0ktTex;
+float time;
+
+float2 ComplexMult(float2 a, float2 b)
+{
+    return float2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+[numthreads(8,8,1)]
+void TimeEvolution (uint3 id : SV_DispatchThreadID)
+{
+    uint width;
+    uint height;
+    H0ktTex.GetDimensions(width, height);
+    float n = id.x - width / 2.0;
+    float m = id.y - height / 2.0;
+    float2 k = float2(n * (2.0 * PI / patchSize), m * (2.0 * PI / patchSize));
+    float kSize = length(k);
+
+    float4 h0 = H0Tex[id.xy];
+    float2 h0k = h0.xy;
+    float2 h0MinusK = h0.zw;
+
+    float omega = sqrt(9.8 * kSize);
+    float sinTheta = sin(omega * time);
+    float cosTheta = cos(omega * time);
+
+    float2 euler = float2(cosTheta, sinTheta);
+    float2 eulerMinus = float2(cosTheta, -sinTheta);
+
+    float2 h0kt = ComplexMult(h0k, euler) + ComplexMult(h0MinusK, eulerMinus);
+
+    H0ktTex[id.xy] = float4(h0kt.x, h0kt.y, 0.0, 1.0);
+}
+
+RWTexture2D<float4> SlopeSpectrumlTex;
+
+[numthreads(8, 8, 1)]
+void GenerateSlopeSpectrum(uint3 id : SV_DispatchThreadID)
+{
+    uint width, height;
+    SlopeSpectrumlTex.GetDimensions(width, height);
+
+    if (id.x >= width || id.y >= height)
+        return;
+    
+    float n = id.x - width / 2.0;
+    float m = id.y - height / 2.0;
+    float2 k = float2(n * (2.0 * PI / patchSize), m * (2.0 * PI / patchSize));
+
+    float2 slopeX;
+    float2 slopeZ;
+
+    float2 h = H0ktTex[id.xy].xy;
+
+    slopeX.x = -k.x * h.y;
+    slopeX.y =  k.x * h.x;
+
+    slopeZ.x = -k.y * h.y;
+    slopeZ.y =  k.y * h.x;
+
+    SlopeSpectrumlTex[id.xy] = float4(slopeX.x, slopeX.y, slopeZ.x, slopeZ.y);
+}
+
+RWTexture2D<float4> DisplacementSpectrumTex;
+
+[numthreads(8, 8, 1)]
+void HorizontalDisplacementSpectrum(uint3 id : SV_DispatchThreadID)
+{
+    uint width, height;
+    DisplacementSpectrumTex.GetDimensions(width, height);
+
+    if (id.x >= width || id.y >= height)
+        return;
+
+    float2 h = H0ktTex[id.xy].xy;
+
+    float n = id.x - width / 2.0;
+    float m = id.y - height / 2.0;
+    float2 k = float2(n * (2.0 * PI / patchSize), m * (2.0 * PI / patchSize));
+    float kSize = length(k);
+
+    float2 displacementX = float2(0.0, 0.0);
+    float2 displacementZ = float2(0.0, 0.0);
+
+    if (kSize > 0.0001)
+    {
+        displacementX = ComplexMult(float2(0, k.x / kSize), h);
+
+        displacementZ = ComplexMult(float2(0, k.y / kSize), h);
+    }
+
+    DisplacementSpectrumTex[id.xy] = float4(displacementX, displacementZ);
+}
+
+RWTexture2D<float4> PingTex;
+RWTexture2D<float4> PongTex;
+RWTexture2D<float4> NormalPingTex;
+RWTexture2D<float4> NormalPongTex;
+RWTexture2D<float4> DisplacementPingTex;
+RWTexture2D<float4> DisplacementPongTex;
+float lambda;
+uint N;
+uint m;
+
+uint GetBitReversalIndex(uint index, uint bits)
+{
+    uint reversed = 0;
+    for (uint i = 0; i < bits; i++)
+    {
+        reversed = (reversed << 1) | (index & 1u);
+        index >>= 1;
+    }
+    return reversed;
+}
+
+[numthreads(8,8,1)]
+void BitReversal_Horizontal(uint3 id : SV_DispatchThreadID)
+{
+    uint width;
+    uint height;
+    H0ktTex.GetDimensions(width, height);
+
+    if (id.x >= width || id.y >= height)
+        return;
+
+    uint bits = (uint)log2((float)width);
+    uint newIndex = GetBitReversalIndex(id.x, bits);
+    PingTex[int2(newIndex, id.y)] = H0ktTex[id.xy];
+    NormalPingTex[int2(newIndex, id.y)] = SlopeSpectrumlTex[id.xy];
+    DisplacementPingTex[int2(newIndex, id.y)] = DisplacementSpectrumTex[id.xy];
+}
+
+[numthreads(8,8,1)]
+void BitReversal_Vertical(uint3 id : SV_DispatchThreadID)
+{
+    uint width;
+    uint height;
+    PingTex.GetDimensions(width, height);
+
+    if (id.x >= width || id.y >= height)
+        return;
+
+    uint bits = (uint)log2((float)width);
+    uint newIndex = GetBitReversalIndex(id.y, bits);
+    PongTex[int2(id.x, newIndex)] = PingTex[id.xy];
+    NormalPongTex[int2(id.x, newIndex)] = NormalPingTex[id.xy];
+    DisplacementPongTex[int2(id.x, newIndex)] = DisplacementPingTex[id.xy];
+}
+
+[numthreads(8, 8, 1)]
+void IFFT_Horizontal(uint3 id : SV_DispatchThreadID)
+{
+    uint t = id.x;
+    uint y = id.y;
+
+    if (t >= N / 2 || y >= N)
+        return;
+
+    uint mHalf = m / 2;
+    uint k = t % mHalf;
+
+    uint p = (t / mHalf) * m + (t % mHalf);
+    uint q = p + mHalf;
+
+    float angle = 2.0f * PI * (float)k / (float)m;
+    float2 W = float2(cos(angle), sin(angle));
+
+    float4 E = PingTex[int2(p, y)];
+    float4 O = PingTex[int2(q, y)];
+
+    float2 T = ComplexMult(W, O.xy);
+
+    PingTex[int2(p, y)] = float4(E.xy + T, E.zw);
+    PingTex[int2(q, y)] = float4(E.xy - T, O.zw);
+
+
+    float4 slopeE = NormalPingTex[int2(p, y)];
+    float4 slopeO = NormalPingTex[int2(q, y)];
+
+    float2 slopeXT = ComplexMult(W, slopeO.xy);
+    float2 slopeZT = ComplexMult(W, slopeO.zw);
+
+    NormalPingTex[int2(p, y)] = float4(slopeE.xy + slopeXT, slopeE.zw + slopeZT);
+    NormalPingTex[int2(q, y)] = float4(slopeE.xy - slopeXT, slopeE.zw - slopeZT);
+
+
+    float4 dispE = DisplacementPingTex[int2(p, y)];
+    float4 dispO = DisplacementPingTex[int2(q, y)];
+
+    float2 dispXT = ComplexMult(W, dispO.xy);
+    float2 dispZT = ComplexMult(W, dispO.zw);
+
+    DisplacementPingTex[int2(p, y)] = float4(dispE.xy + dispXT, dispE.zw + dispZT);
+    DisplacementPingTex[int2(q, y)] = float4(dispE.xy - dispXT, dispE.zw - dispZT);
+}
+
+[numthreads(8, 8, 1)]
+void IFFT_Vertical(uint3 id : SV_DispatchThreadID)
+{
+    uint t = id.y;
+    uint x = id.x;
+
+    if (t >= N / 2 || x >= N)
+        return;
+
+    uint mHalf = m / 2;
+    uint k = t % mHalf;
+
+    uint p = (t / mHalf) * m + (t % mHalf);
+    uint q = p + mHalf;
+
+    float angle = 2.0f * PI * (float)k / (float)m;
+    float2 W = float2(cos(angle), sin(angle));
+
+    float4 E = PongTex[int2(x, p)];
+    float4 O = PongTex[int2(x, q)];
+
+    float2 T = ComplexMult(W, O);
+
+    PongTex[int2(x, p)] = float4(E.xy + T, E.zw);
+    PongTex[int2(x, q)] = float4(E.xy - T, O.zw);
+
+
+    float4 slopeE = NormalPongTex[int2(x, p)];
+    float4 slopeO = NormalPongTex[int2(x, q)];
+
+    float2 slopeXT = ComplexMult(W, slopeO.xy);
+    float2 slopeZT = ComplexMult(W, slopeO.zw);
+
+    NormalPongTex[int2(x, p)] = float4(slopeE.xy + slopeXT, slopeE.zw + slopeZT);
+    NormalPongTex[int2(x, q)] = float4(slopeE.xy - slopeXT, slopeE.zw - slopeZT);
+
+
+    float4 dispE = DisplacementPongTex[int2(x, p)];
+    float4 dispO = DisplacementPongTex[int2(x, q)];
+
+    float2 dispXT = ComplexMult(W, dispO.xy);
+    float2 dispZT = ComplexMult(W, dispO.zw);
+
+    DisplacementPongTex[int2(x, p)] = float4(dispE.xy + dispXT, dispE.zw + dispZT);
+    DisplacementPongTex[int2(x, q)] = float4(dispE.xy - dispXT, dispE.zw - dispZT);
+}
+
+[numthreads(8, 8, 1)]
+void CenterCorrection(uint3 id : SV_DispatchThreadID)
+{
+    uint width, height;
+    PongTex.GetDimensions(width, height);
+
+    if (id.x >= width || id.y >= height)
+        return;
+
+    //float4 value = PongTex[id.xy];
+
+    float sign = ((id.x + id.y) & 1u) == 0u ? 1.0 : -1.0;
+
+    float heightReal = PongTex[id.xy].x * sign;
+    float dispXReal = DisplacementPongTex[id.xy].x * sign; 
+    float dispZReal = DisplacementPongTex[id.xy].z * sign;
+
+    PongTex[id.xy] = float4(dispXReal * lambda, heightReal, dispZReal * lambda, 1.0);
+
+    //PongTex[id.xy] = float4(value.x * sign, value.y * sign, value.z, value.w);
+
+    float4 normalValue = NormalPongTex[id.xy];
+    NormalPongTex[id.xy] = normalValue * sign;
+}
+
+RWTexture2D<float4> NormalTex;
+float normalStrength;
+float heightScale;
+
+[numthreads(8, 8, 1)]
+void GenerateNormalMap(uint3 id : SV_DispatchThreadID)
+{
+    uint width, height;
+    NormalPongTex.GetDimensions(width, height);
+
+    if (id.x >= width || id.y >= height)
+        return;
+
+    // Read spatial slopes
+    float4 slopes = NormalPongTex[id.xy];
+
+    float slopeX = slopes.r;
+    float slopeZ = slopes.b;
+
+    // Construct normal
+    float3 normal = normalize(float3(-slopeX * heightScale * normalStrength, -slopeZ * heightScale * normalStrength, 1.0));
+
+    // Encode normal from [-1, 1] to [0, 1]
+    NormalTex[id.xy] = float4(normal * 0.5 + 0.5, 1.0);
+}

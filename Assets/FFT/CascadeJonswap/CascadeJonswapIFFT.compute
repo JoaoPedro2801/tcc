@@ -1,0 +1,672 @@
+// Each #kernel tells which function to compile; you can have many kernels
+#pragma kernel CSMain
+#pragma kernel TimeEvolution
+#pragma kernel IFFT_Horizontal
+#pragma kernel IFFT_Vertical
+#pragma kernel BitReversal_Horizontal
+#pragma kernel BitReversal_Vertical
+#pragma kernel CenterCorrection
+#pragma kernel GenerateNormalMap
+#pragma kernel GenerateSlopeSpectrum
+#pragma kernel HorizontalDisplacementSpectrum
+#pragma kernel GenerateDisplacementDerivativeSpectrum
+#pragma kernel BitReversal_Derivatives_Horizontal
+#pragma kernel BitReversal_Derivatives_Vertical
+#pragma kernel GenerateFoamMask
+
+#define PI 3.14159265359f
+
+float windSpeed;
+float2 windDirection;
+float patchSize;
+float fetch;
+float gamma;
+float time;
+float deltaTime;
+float lambda;
+uint N;
+uint m;
+float normalStrength;
+float heightScale;
+float foamThreshold;
+float foamDecayRate;
+float kMax;
+float kMin;
+float directionalSpread;
+float directionalNormalization;
+float foamSoftness;
+
+float patchSize0;
+float patchSize1;
+float patchSize2;
+Texture2D<float4> derivative0;
+Texture2D<float4> derivative1;
+RWTexture2D<float4> derivative2;
+float t0;
+float t1;
+float t2;
+float s0;
+float s1;
+float s2;
+float d0;
+float d1;
+float d2;
+RWTexture2D<float4> FoamTex0;
+RWTexture2D<float4> FoamTex1;
+RWTexture2D<float4> FoamTex2;   
+
+RWTexture2D<float4> Result;
+RWTexture2D<float4> H0Tex;
+RWTexture2D<float4> H0ktTex;
+RWTexture2D<float4> SlopeSpectrumlTex;
+RWTexture2D<float4> DisplacementSpectrumTex;
+RWTexture2D<float4> DisplacementDerivativeXSpectrumTex;
+RWTexture2D<float4> DisplacementDerivativeZSpectrumTex;
+RWTexture2D<float4> DisplacementDerivativeXPingTex;
+RWTexture2D<float4> DisplacementDerivativeZPingTex;
+RWTexture2D<float4> DisplacementDerivativeXPongTex;
+RWTexture2D<float4> DisplacementDerivativeZPongTex;
+RWTexture2D<float4> PingTex;
+RWTexture2D<float4> PongTex;
+RWTexture2D<float4> NormalPingTex;
+RWTexture2D<float4> NormalPongTex;
+RWTexture2D<float4> DisplacementPingTex;
+RWTexture2D<float4> DisplacementPongTex;
+RWTexture2D<float4> NormalTex;
+RWTexture2D<float4> FoamTex; 
+
+RWTexture2D<float4> DerivativesTex;
+Texture2D<float4> DerivativesTex0;
+Texture2D<float4> DerivativesTex1;
+Texture2D<float4> DerivativesTex2;
+RWTexture2D<float4> FoamMaskTex;
+SamplerState sampler_linear_repeat;
+
+float random(float2 seed)
+{
+    return(frac(sin(dot(seed.xy, float2(12.9898, 18.233))) * 43547.3582)) * 1;
+}
+
+float Jonswap(float2 k)
+{
+    float kSize = length(k);
+    if (kSize < 0.0001) 
+        return 0.0;
+
+    float lowPass = smoothstep(kMin * 0.8, kMin * 1.2, kSize);
+    float highPass = 1.0 - smoothstep(kMax * 0.8, kMax * 1.2, kSize);
+    float filter = lowPass * highPass;
+    
+    float g = 9.81;
+    float omega = sqrt(g * kSize);
+    float omega_p = 22.0 * pow((g * g) / (windSpeed * fetch), 1.0 / 3.0);
+    float alpha = 0.076 * pow((windSpeed * windSpeed) / (fetch * g), 0.22);
+    float sigma = (omega <= omega_p) ? 0.07 : 0.09;
+    float r = exp(-pow(omega - omega_p, 2.0) / (2.0 * (sigma * sigma) * (omega_p * omega_p)));
+    float peakEnhancement = pow(gamma, r);
+    float S = (alpha * (g * g)) / pow(omega, 5.0) * exp(-1.25 * pow(omega_p / omega, 4.0)) * peakEnhancement;
+
+    float Conv = g / (2.0 * omega * kSize);
+
+    float directionalFilter = dot(normalize(k), normalize(windDirection));
+    directionalFilter = max(0.0, directionalFilter); 
+    directionalFilter *= directionalFilter;
+
+    //float2 kDir = k / kSize;
+    //float windLength = length(windDirection);
+    //float2 windDir = (windLength > 0.00001) ? windDirection / windLength : float2(1.0, 0.0);
+    //float cosTheta = clamp(dot(kDir, windDir), -1.0, 1.0);
+    //float cosHalfAngleSquared = 0.5 * (1.0 + cosTheta);
+
+    //float directionalFilter = directionalNormalization * pow(cosHalfAngleSquared, directionalSpread);
+
+    return S * Conv * directionalFilter * filter;
+}
+
+float2 GetInitialTex(float2 complex, float P)
+{
+    float h01 = (complex.x * sqrt(P)) / sqrt(2.0);
+    float h02 = (complex.y * sqrt(P)) / sqrt(2.0);
+    return float2(h01, h02);
+}
+
+float2 BoxMuller(float2 uniformRandoms)
+{
+    float u1 = max(uniformRandoms.x, 0.000001);
+    float u2 = uniformRandoms.y;
+    float z1 = sqrt(-2.0 * log(u1)) * cos(2.0 * PI * u2);
+    float z2 = sqrt(-2.0 * log(u1)) * sin(2.0 * PI * u2);
+    return float2(z1, z2);
+}
+
+[numthreads(8,8,1)]
+void CSMain (uint3 id : SV_DispatchThreadID)
+{
+    uint width;
+    uint height;
+    Result.GetDimensions(width, height);
+    float n = id.x - width / 2.0;
+    float m = id.y - height / 2.0;
+    float2 k = float2(n * (2.0 * PI / patchSize), m * (2.0 * PI / patchSize));
+
+    float dK = 2.0 * PI / patchSize;
+    float dk_area = dK * dK;
+    
+    float P = Jonswap(k);
+
+    P *= dk_area;
+
+    float complex1 = random(id.xy + float2(263.637, 672.087));
+    float complex2 = random(id.xy + float2(857.468, 946.892));
+    float2 complexNumber = BoxMuller(float2(complex1, complex2));
+
+    float2 h0 = GetInitialTex(complexNumber, P);
+
+    float2 mirrorIdxy = float2((width - id.x) % width, (height - id.y) % height);
+    float2 minusK = float2(-k.x, -k.y);
+    
+    float minusP = Jonswap(minusK);
+
+    minusP *= dk_area;
+
+    float complex3 = random(mirrorIdxy + float2(263.637, 672.087));
+    float complex4 = random(mirrorIdxy + float2(857.468, 946.892));
+    float2 complexNumberMinus = BoxMuller(float2(complex3, complex4));
+
+    float2 minusH0 = GetInitialTex(complexNumberMinus, minusP);
+    minusH0.y = -minusH0.y;
+
+    Result[id.xy] = float4(h0.x, h0.y, minusH0.x, minusH0.y);
+}
+
+float2 ComplexMult(float2 a, float2 b)
+{
+    return float2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+[numthreads(8,8,1)]
+void TimeEvolution (uint3 id : SV_DispatchThreadID)
+{
+    uint width;
+    uint height;
+    H0ktTex.GetDimensions(width, height);
+    float n = id.x - width / 2.0;
+    float m = id.y - height / 2.0;
+    float2 k = float2(n * (2.0 * PI / patchSize), m * (2.0 * PI / patchSize));
+    float kSize = length(k);
+
+    float4 h0 = H0Tex[id.xy];
+    float2 h0k = h0.xy;
+    float2 h0MinusK = h0.zw;
+
+    float omega = sqrt(9.81 * kSize);
+    float sinTheta = sin(omega * time);
+    float cosTheta = cos(omega * time);
+
+    float2 euler = float2(cosTheta, sinTheta);
+    float2 eulerMinus = float2(cosTheta, -sinTheta);
+
+    float2 h0kt = ComplexMult(h0k, euler) + ComplexMult(h0MinusK, eulerMinus);
+
+    H0ktTex[id.xy] = float4(h0kt.x, h0kt.y, 0.0, 1.0);
+}
+
+[numthreads(8, 8, 1)]
+void GenerateSlopeSpectrum(uint3 id : SV_DispatchThreadID)
+{
+    uint width, height;
+    SlopeSpectrumlTex.GetDimensions(width, height);
+
+    if (id.x >= width || id.y >= height)
+        return;
+    
+    float n = id.x - width / 2.0;
+    float m = id.y - height / 2.0;
+    float2 k = float2(n * (2.0 * PI / patchSize), m * (2.0 * PI / patchSize));
+
+    float2 slopeX;
+    float2 slopeZ;
+
+    float2 h = H0ktTex[id.xy].xy;
+
+    slopeX.x = -k.x * h.y;
+    slopeX.y =  k.x * h.x;
+
+    slopeZ.x = -k.y * h.y;
+    slopeZ.y =  k.y * h.x;
+
+    SlopeSpectrumlTex[id.xy] = float4(slopeX.x, slopeX.y, slopeZ.x, slopeZ.y);
+}
+
+[numthreads(8, 8, 1)]
+void HorizontalDisplacementSpectrum(uint3 id : SV_DispatchThreadID)
+{
+    uint width, height;
+    DisplacementSpectrumTex.GetDimensions(width, height);
+
+    if (id.x >= width || id.y >= height)
+        return;
+
+    float2 h = H0ktTex[id.xy].xy;
+
+    float n = id.x - width / 2.0;
+    float m = id.y - height / 2.0;
+    float2 k = float2(n * (2.0 * PI / patchSize), m * (2.0 * PI / patchSize));
+    float kSize = length(k);
+
+    float2 displacementX = float2(0.0, 0.0);
+    float2 displacementZ = float2(0.0, 0.0);
+
+    if (kSize > 0.0001)
+    {
+        displacementX = ComplexMult(float2(0, k.x / kSize), h);
+
+        displacementZ = ComplexMult(float2(0, k.y / kSize), h);
+    }
+
+    DisplacementSpectrumTex[id.xy] = float4(displacementX, displacementZ);
+}
+
+[numthreads(8, 8, 1)]
+void GenerateDisplacementDerivativeSpectrum(uint3 id : SV_DispatchThreadID)
+{
+    uint width, height;
+    DisplacementDerivativeXSpectrumTex.GetDimensions(width, height);
+
+    if (id.x >= width || id.y >= height)
+        return;
+
+    float n = (float)id.x - width / 2.0;
+    float m = (float)id.y - height / 2.0;
+
+    float2 k = float2(
+        n * (2.0 * PI / patchSize),
+        m * (2.0 * PI / patchSize)
+    );
+
+    float2 displacementX = DisplacementSpectrumTex[id.xy].xy;
+    float2 displacementZ = DisplacementSpectrumTex[id.xy].zw;
+
+    // Derivadas de Dx
+    float2 dDx_dx = ComplexMult(float2(0.0, k.x), displacementX);
+    float2 dDx_dz = ComplexMult(float2(0.0, k.y), displacementX);
+
+    // Derivadas de Dz
+    float2 dDz_dx = ComplexMult(float2(0.0, k.x), displacementZ);
+    float2 dDz_dz = ComplexMult(float2(0.0, k.y), displacementZ);
+
+    DisplacementDerivativeXSpectrumTex[id.xy] = float4(dDx_dx, dDx_dz);
+
+    DisplacementDerivativeZSpectrumTex[id.xy] = float4(dDz_dx, dDz_dz);
+}
+
+uint GetBitReversalIndex(uint index, uint bits)
+{
+    uint reversed = 0;
+    for (uint i = 0; i < bits; i++)
+    {
+        reversed = (reversed << 1) | (index & 1u);
+        index >>= 1;
+    }
+    return reversed;
+}
+
+[numthreads(8,8,1)]
+void BitReversal_Horizontal(uint3 id : SV_DispatchThreadID)
+{
+    uint width;
+    uint height;
+    H0ktTex.GetDimensions(width, height);
+
+    if (id.x >= width || id.y >= height)
+        return;
+
+    uint bits = (uint)log2((float)width);
+    uint newIndex = GetBitReversalIndex(id.x, bits);
+    PingTex[int2(newIndex, id.y)] = H0ktTex[id.xy];
+    NormalPingTex[int2(newIndex, id.y)] = SlopeSpectrumlTex[id.xy];
+    DisplacementPingTex[int2(newIndex, id.y)] = DisplacementSpectrumTex[id.xy];
+}
+
+[numthreads(8, 8, 1)]
+void BitReversal_Derivatives_Horizontal(uint3 id : SV_DispatchThreadID)
+{
+    uint width, height;
+    DisplacementDerivativeXSpectrumTex.GetDimensions(width, height);
+
+    if (id.x >= width || id.y >= height)
+        return;
+
+    uint bits = (uint)log2((float)width);
+    uint newIndex = GetBitReversalIndex(id.x, bits);
+
+    DisplacementDerivativeXPingTex[int2(newIndex, id.y)] =
+        DisplacementDerivativeXSpectrumTex[id.xy];
+
+    DisplacementDerivativeZPingTex[int2(newIndex, id.y)] =
+        DisplacementDerivativeZSpectrumTex[id.xy];
+}
+
+[numthreads(8,8,1)]
+void BitReversal_Vertical(uint3 id : SV_DispatchThreadID)
+{
+    uint width;
+    uint height;
+    PingTex.GetDimensions(width, height);
+
+    if (id.x >= width || id.y >= height)
+        return;
+
+    uint bits = (uint)log2((float)width);
+    uint newIndex = GetBitReversalIndex(id.y, bits);
+    PongTex[int2(id.x, newIndex)] = PingTex[id.xy];
+    NormalPongTex[int2(id.x, newIndex)] = NormalPingTex[id.xy];
+    DisplacementPongTex[int2(id.x, newIndex)] = DisplacementPingTex[id.xy];
+}
+
+[numthreads(8, 8, 1)]
+void BitReversal_Derivatives_Vertical(uint3 id : SV_DispatchThreadID)
+{
+    uint width, height;
+    DisplacementDerivativeXPingTex.GetDimensions(width, height);
+
+    if (id.x >= width || id.y >= height)
+        return;
+
+    uint bits = (uint)log2((float)height);
+    uint newIndex = GetBitReversalIndex(id.y, bits);
+
+    DisplacementDerivativeXPongTex[int2(id.x, newIndex)] =
+        DisplacementDerivativeXPingTex[id.xy];
+
+    DisplacementDerivativeZPongTex[int2(id.x, newIndex)] =
+        DisplacementDerivativeZPingTex[id.xy];
+}
+
+[numthreads(8, 8, 1)]
+void IFFT_Horizontal(uint3 id : SV_DispatchThreadID)
+{
+    uint t = id.x;
+    uint y = id.y;
+
+    if (t >= N / 2 || y >= N)
+        return;
+
+    uint mHalf = m / 2;
+    uint k = t % mHalf;
+
+    uint p = (t / mHalf) * m + (t % mHalf);
+    uint q = p + mHalf;
+
+    float angle = 2.0f * PI * (float)k / (float)m;
+    float2 W = float2(cos(angle), sin(angle));
+
+    float4 E = PingTex[int2(p, y)];
+    float4 O = PingTex[int2(q, y)];
+
+    float2 T = ComplexMult(W, O.xy);
+
+    PingTex[int2(p, y)] = float4(E.xy + T, E.zw);
+    PingTex[int2(q, y)] = float4(E.xy - T, O.zw);
+
+
+    float4 slopeE = NormalPingTex[int2(p, y)];
+    float4 slopeO = NormalPingTex[int2(q, y)];
+
+    float2 slopeXT = ComplexMult(W, slopeO.xy);
+    float2 slopeZT = ComplexMult(W, slopeO.zw);
+
+    NormalPingTex[int2(p, y)] = float4(slopeE.xy + slopeXT, slopeE.zw + slopeZT);
+    NormalPingTex[int2(q, y)] = float4(slopeE.xy - slopeXT, slopeE.zw - slopeZT);
+
+
+    float4 dispE = DisplacementPingTex[int2(p, y)];
+    float4 dispO = DisplacementPingTex[int2(q, y)];
+
+    float2 dispXT = ComplexMult(W, dispO.xy);
+    float2 dispZT = ComplexMult(W, dispO.zw);
+
+    DisplacementPingTex[int2(p, y)] = float4(dispE.xy + dispXT, dispE.zw + dispZT);
+    DisplacementPingTex[int2(q, y)] = float4(dispE.xy - dispXT, dispE.zw - dispZT);
+
+    float4 derivativeXE = DisplacementDerivativeXPingTex[int2(p, y)];
+    float4 derivativeXO = DisplacementDerivativeXPingTex[int2(q, y)];
+
+    float4 derivativeZE = DisplacementDerivativeZPingTex[int2(p, y)];
+    float4 derivativeZO = DisplacementDerivativeZPingTex[int2(q, y)];
+
+    float2 derivativeX1 = ComplexMult(W, derivativeXO.xy);
+    float2 derivativeX2 = ComplexMult(W, derivativeXO.zw);
+
+    float2 derivativeZ1 = ComplexMult(W, derivativeZO.xy);
+    float2 derivativeZ2 = ComplexMult(W, derivativeZO.zw);
+
+    DisplacementDerivativeXPingTex[int2(p, y)] = float4(derivativeXE.xy + derivativeX1, derivativeXE.zw + derivativeX2);
+
+    DisplacementDerivativeXPingTex[int2(q, y)] = float4(derivativeXE.xy - derivativeX1, derivativeXE.zw - derivativeX2);
+
+    DisplacementDerivativeZPingTex[int2(p, y)] = float4(derivativeZE.xy + derivativeZ1, derivativeZE.zw + derivativeZ2);
+
+    DisplacementDerivativeZPingTex[int2(q, y)] = float4(derivativeZE.xy - derivativeZ1, derivativeZE.zw - derivativeZ2);
+}
+
+[numthreads(8, 8, 1)]
+void IFFT_Vertical(uint3 id : SV_DispatchThreadID)
+{
+    uint t = id.y;
+    uint x = id.x;
+
+    if (t >= N / 2 || x >= N)
+        return;
+
+    uint mHalf = m / 2;
+    uint k = t % mHalf;
+
+    uint p = (t / mHalf) * m + (t % mHalf);
+    uint q = p + mHalf;
+
+    float angle = 2.0f * PI * (float)k / (float)m;
+    float2 W = float2(cos(angle), sin(angle));
+
+    float4 E = PongTex[int2(x, p)];
+    float4 O = PongTex[int2(x, q)];
+
+    float2 T = ComplexMult(W, O);
+
+    PongTex[int2(x, p)] = float4(E.xy + T, E.zw);
+    PongTex[int2(x, q)] = float4(E.xy - T, O.zw);
+
+
+    float4 slopeE = NormalPongTex[int2(x, p)];
+    float4 slopeO = NormalPongTex[int2(x, q)];
+
+    float2 slopeXT = ComplexMult(W, slopeO.xy);
+    float2 slopeZT = ComplexMult(W, slopeO.zw);
+
+    NormalPongTex[int2(x, p)] = float4(slopeE.xy + slopeXT, slopeE.zw + slopeZT);
+    NormalPongTex[int2(x, q)] = float4(slopeE.xy - slopeXT, slopeE.zw - slopeZT);
+
+
+    float4 dispE = DisplacementPongTex[int2(x, p)];
+    float4 dispO = DisplacementPongTex[int2(x, q)];
+
+    float2 dispXT = ComplexMult(W, dispO.xy);
+    float2 dispZT = ComplexMult(W, dispO.zw);
+
+    DisplacementPongTex[int2(x, p)] = float4(dispE.xy + dispXT, dispE.zw + dispZT);
+    DisplacementPongTex[int2(x, q)] = float4(dispE.xy - dispXT, dispE.zw - dispZT);
+
+    float4 derivativeXE = DisplacementDerivativeXPongTex[int2(x, p)];
+    float4 derivativeXO = DisplacementDerivativeXPongTex[int2(x, q)];
+
+    float4 derivativeZE = DisplacementDerivativeZPongTex[int2(x, p)];
+    float4 derivativeZO = DisplacementDerivativeZPongTex[int2(x, q)];
+
+    float2 derivativeX1 = ComplexMult(W, derivativeXO.xy);
+    float2 derivativeX2 = ComplexMult(W, derivativeXO.zw);
+
+    float2 derivativeZ1 = ComplexMult(W, derivativeZO.xy);
+    float2 derivativeZ2 = ComplexMult(W, derivativeZO.zw);
+
+    DisplacementDerivativeXPongTex[int2(x, p)] = float4(derivativeXE.xy + derivativeX1, derivativeXE.zw + derivativeX2);
+
+    DisplacementDerivativeXPongTex[int2(x, q)] = float4(derivativeXE.xy - derivativeX1, derivativeXE.zw - derivativeX2);
+
+    DisplacementDerivativeZPongTex[int2(x, p)] = float4(derivativeZE.xy + derivativeZ1, derivativeZE.zw + derivativeZ2);
+
+    DisplacementDerivativeZPongTex[int2(x, q)] = float4(derivativeZE.xy - derivativeZ1, derivativeZE.zw - derivativeZ2);
+}
+
+[numthreads(8, 8, 1)]
+void CenterCorrection(uint3 id : SV_DispatchThreadID)
+{
+    uint width, height;
+    PongTex.GetDimensions(width, height);
+
+    if (id.x >= width || id.y >= height)
+        return;
+
+    float sign = ((id.x + id.y) & 1u) == 0u ? 1.0 : -1.0;
+
+    float heightReal = PongTex[id.xy].x * sign * heightScale;
+    float dispXReal = DisplacementPongTex[id.xy].x * sign * heightScale; 
+    float dispZReal = DisplacementPongTex[id.xy].z * sign * heightScale;
+
+    PongTex[id.xy] = float4(dispXReal * lambda, heightReal, dispZReal * lambda, 1.0);
+
+    float4 normalValue = NormalPongTex[id.xy];
+    NormalPongTex[id.xy] = normalValue * sign;
+
+    float4 derivativeX = DisplacementDerivativeXPongTex[id.xy];
+    float4 derivativeZ = DisplacementDerivativeZPongTex[id.xy];
+
+    DisplacementDerivativeXPongTex[id.xy] = derivativeX * sign * lambda;
+    DisplacementDerivativeZPongTex[id.xy] = derivativeZ * sign * lambda;
+}
+
+
+[numthreads(8, 8, 1)]
+void GenerateNormalMap(uint3 id : SV_DispatchThreadID)
+{
+    uint width, height;
+    NormalPongTex.GetDimensions(width, height);
+
+    if (id.x >= width || id.y >= height)
+        return;
+
+    // Inclinações da superfície
+    float4 slopes = NormalPongTex[id.xy];
+
+    float slopeX = slopes.r * heightScale;
+    float slopeZ = slopes.b * heightScale;
+
+    // Derivadas dos deslocamentos horizontais
+    float4 derivativeX = DisplacementDerivativeXPongTex[id.xy];
+    float4 derivativeZ = DisplacementDerivativeZPongTex[id.xy];
+
+    // Mantém o uso atual de heightScale
+    float dDx_dx = derivativeX.r * heightScale;
+    float dDx_dz = derivativeX.b * heightScale;
+
+    float dDz_dx = derivativeZ.r * heightScale;
+    float dDz_dz = derivativeZ.b * heightScale;
+
+    // Exporta as quatro derivadas horizontais
+    DerivativesTex[id.xy] = float4(
+        dDx_dx,
+        dDx_dz,
+        dDz_dx,
+        dDz_dz
+    );
+
+    // Tangente na direção X
+    float3 tangentX = float3(
+        1.0 + dDx_dx,
+        dDz_dx,
+        slopeX
+    );
+
+    // Tangente na direção Z
+    float3 tangentZ = float3(
+        dDx_dz,
+        1.0 + dDz_dz,
+        slopeZ
+    );
+
+    // Normal da superfície
+    float3 normal = normalize(cross(tangentX, tangentZ));
+
+    normal.xy *= normalStrength;
+    normal = normalize(normal);
+
+    NormalTex[id.xy] = float4(normal * 0.5 + 0.5, 1.0);
+}
+
+/*
+[numthreads(8, 8, 1)]
+void GenerateFoamMask(uint3 id : SV_DispatchThreadID)
+{
+    uint width, height;
+    FoamTex.GetDimensions(width, height);
+
+    if (id.x >= width || id.y >= height)
+        return;
+
+    // (dDx_dx, dDx_dz, dDz_dx, dDz_dz), já com sign, lambda e heightScale
+    float4 d = DerivativesTex[id.xy];
+
+    // Determinante do Jacobiano desta cascata
+    float J = (1.0 + d.r) * (1.0 + d.a) - d.g * d.b;
+
+    // Espuma nova onde J < foamThreshold
+    float newFoam = 1.0 - smoothstep(foamThreshold - foamSoftness, foamThreshold, J);
+
+    // Persistência: decaimento exponencial + acúmulo
+    float previousFoam = FoamTex[id.xy].r * exp(-foamDecayRate * deltaTime);
+    float foam = saturate(previousFoam + newFoam);
+
+    FoamTex[id.xy] = float4(foam, foam, foam, 1.0);
+}
+    */
+
+[numthreads(8, 8, 1)]
+void GenerateFoamMask(uint3 id : SV_DispatchThreadID)
+{
+    uint width, height;
+    FoamTex0.GetDimensions(width, height);
+
+    if (id.x >= width || id.y >= height)
+        return;
+
+    float2 uv = (id.xy + 0.5) / float2(width, height);
+
+    // Amostra alinhando a escala física de cada cascade em relação à patchSize2 (ou à cascade desejada)
+    float4 deriv0 = derivative0.SampleLevel(sampler_linear_repeat, uv * (patchSize2 / patchSize0), 0);
+    float4 deriv1 = derivative1.SampleLevel(sampler_linear_repeat, uv * (patchSize2 / patchSize1), 0);
+    float4 deriv2 = derivative2[id.xy];
+
+    float4 c0D = deriv0 + deriv1 + deriv2;
+    float4 c1D = deriv1 + deriv2;
+    float4 c2D = deriv2;
+
+    // Nota: no seu código estava J0 usando d0 em vez de c0D
+    float J0 = (1.0 + c0D.r) * (1.0 + c0D.a) - c0D.g * c0D.b;
+    float J1 = (1.0 + c1D.r) * (1.0 + c1D.a) - c1D.g * c1D.b;
+    float J2 = (1.0 + c2D.r) * (1.0 + c2D.a) - c2D.g * c2D.b;
+
+    float newFoam0 = 1.0 - smoothstep(t0 - s0, t0, J0);
+    float newFoam1 = 1.0 - smoothstep(t1 - s1, t1, J1);
+    float newFoam2 = 1.0 - smoothstep(t2 - s2, t2, J2);
+
+    float prev0 = FoamTex0[id.xy].r * exp(-d0 * deltaTime);
+    float prev1 = FoamTex1[id.xy].r * exp(-d1 * deltaTime);
+    float prev2 = FoamTex2[id.xy].r * exp(-d2 * deltaTime);
+
+    float f0 = saturate(prev0 + newFoam0);
+    float f1 = saturate(prev1 + newFoam1);
+    float f2 = saturate(prev2 + newFoam2);
+
+    FoamTex0[id.xy] = float4(f0, f0, f0, 1.0);
+    FoamTex1[id.xy] = float4(f1, f1, f1, 1.0);
+    FoamTex2[id.xy] = float4(f2, f2, f2, 1.0);
+}
